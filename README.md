@@ -58,7 +58,10 @@ fixed columns plus a certified lower bound on the optimum of the free ones.
 - **Symmetry breaking** keeps the patterns in decreasing lexicographic order.
 - A **ladder of targets**: exhausting the tree at a threshold `T` below the
   best known error certifies `OPT >= T`, and that tree is much smaller than the
-  one of the proof. A **watcher** stops attempts that will not finish.
+  one of the proof. A **watcher** stops attempts that will not finish. When
+  the ladder has ended, the tree **climbs**: targets just above the bound
+  reached, the step doubling after each success, unwatched and each with all
+  the time left, so that the whole budget is used.
 - A **grid bound**, the isolation bound summed over a partition of the matrix
   into blocks, is the only bound left at rank 10.
 
@@ -209,6 +212,12 @@ margin; 7, the scaling study. Blocks 3 and 5 need `gurobi_cl` on the `PATH`
 (or in `GUROBI_CL`) and Python 3 with `pip install ortools python-sat`; the
 others need only the binary. Every block resumes where it stopped, and a
 machine-speed probe before each block waits while the machine is throttled.
+
+`experiments/paper600.py` runs the equal-budget comparison: bmf, the compact
+integer program under Gurobi, CP-SAT and RC2 with the same time limit per
+case (600 s by default), every line a solver prints being stamped with its
+time. Its docstring lists the suites and how to stop and resume them. The
+tables above were measured before the climb stage was added.
 
 Time-limited values move with the machine's speed, and multi-threaded runs are
 not bit-reproducible since the work split between threads depends on timing:

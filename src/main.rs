@@ -407,6 +407,9 @@ fn main() {
     let mut proved = lb >= ub;
     let mut interrupted = false;
     let mut bb_nodes = 0u64;
+    // Refined grid bound and its time, once it has run.
+    let mut refined: Option<(u64, f64)> = None;
+    let mut grid_ran = false;
 
     // Phase 3: branch and bound on column patterns.
     if !proved && !a.no_bb {
@@ -428,7 +431,32 @@ fn main() {
             reverse_order: a.reverse_order,
             sort_children: a.sort_children,
         };
-        let s = bb::solve(&red, a.rank, ub, lb, nthreads, cutoff, a.verbose && !a.json, settings);
+        // The refined grid bound runs between the ladder and the climb, on
+        // the time kept for it, so that the tree has the rest to the end.
+        let mut between = |lb_now: u64| {
+            if no_grid {
+                return lb_now;
+            }
+            let t2 = Instant::now();
+            // After a first Ctrl+C the bound still gets one minute.
+            let share = if interruption::requested() {
+                Duration::from_secs(60)
+            } else {
+                reserve
+            };
+            let lb2 = bounds::grid_bound(
+                &red, a.rank, nthreads, lb_now, true, t2 + share, a.verbose && !a.json,
+            );
+            grid_ran = true;
+            if lb2 > lb_now {
+                refined = Some((lb2, t2.elapsed().as_secs_f64()));
+            }
+            lb2
+        };
+        let s = bb::solve_with(
+            &red, a.rank, ub, lb, nthreads, cutoff, deadline, a.verbose && !a.json, settings,
+            &mut between,
+        );
         // The tree beat the EA: rebuild the factors from the column patterns
         // and check the error both on the reduced and on the original matrix.
         if !s.patterns.is_empty() && s.ub < ub {
@@ -469,8 +497,8 @@ fn main() {
         }
     }
 
-    // Phase 4: refined grid bound with the remaining time.
-    if !proved && !no_grid {
+    // Phase 4: refined grid bound, if the branch and bound did not get to it.
+    if !proved && !no_grid && !grid_ran {
         let t2 = Instant::now();
         // After a first Ctrl+C the bound still gets one minute; a second
         // Ctrl+C exits immediately.
@@ -481,16 +509,13 @@ fn main() {
         };
         let lb2 = bounds::grid_bound(&red, a.rank, nthreads, lb, true, cutoff2, a.verbose && !a.json);
         if lb2 > lb {
-            if !a.json {
-                println!(
-                    "phase 4  : refined grid bound {lb2} in {:.2}s",
-                    t2.elapsed().as_secs_f64()
-                );
-            }
+            refined = Some((lb2, t2.elapsed().as_secs_f64()));
             lb = lb2.min(ub);
             proved = lb >= ub;
         }
-
+    }
+    if let (Some((lb2, secs)), false) = (refined, a.json) {
+        println!("phase 4  : refined grid bound {lb2} in {secs:.2}s");
     }
 
     let time_limit = start.elapsed().as_secs_f64();

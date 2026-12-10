@@ -1173,6 +1173,7 @@ fn pass(
 /// Runs the branch and bound at rank `pos`. `ub` is the incumbent cost and
 /// the initial pruning threshold; `lb0` is a lower bound known from
 /// elsewhere, used as the starting point of the target ladder.
+#[allow(clippy::too_many_arguments)]
 pub fn solve(
     red: &Reduced,
     pos: usize,
@@ -1182,6 +1183,27 @@ pub fn solve(
     deadline: Instant,
     verbose: bool,
     settings: Settings,
+) -> Outcome {
+    solve_with(red, pos, ub, lb0, nthreads, deadline, deadline, verbose, settings, &mut |lb| lb)
+}
+
+/// As `solve`, with a bound from outside computed in the middle. The proof
+/// and the ladder run until `cutoff`; `between` is then given the lower
+/// bound reached and returns one at least as good; the climb takes the time
+/// left until `deadline`. `between` is not called if the search proves, or
+/// cannot run, before that point.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_with(
+    red: &Reduced,
+    pos: usize,
+    ub: u64,
+    lb0: u64,
+    nthreads: usize,
+    cutoff: Instant,
+    deadline: Instant,
+    verbose: bool,
+    settings: Settings,
+    between: &mut dyn FnMut(u64) -> u64,
 ) -> Outcome {
     let empty = Outcome {
         lb: lb0.min(ub),
@@ -1213,7 +1235,7 @@ pub fn solve(
     let mut spaces: Vec<Space> = (0..nthreads)
         .map(|_| Space::new(c.m, c.r, subsets, c.n))
         .collect();
-    let (residual, cuts) = residuals(&c, subsets, ub, &mut spaces, deadline);
+    let (residual, cuts) = residuals(&c, subsets, ub, &mut spaces, cutoff);
     let residual: Vec<u64> = if c.settings.no_residuals {
         vec![0; residual.len()]
     } else {
@@ -1268,14 +1290,16 @@ pub fn solve(
         nodes: 0,
     };
 
-    // Proof of the incumbent first, with four fifths of the time.
+    // Proof of the incumbent first, with four fifths of the time. Without
+    // the ladder nothing waits for the time a cut would free, so the proof
+    // is not watched.
     let mut hi = e.ub;
-    if e.lb < e.ub && !interruption::expired(deadline) {
-        let rest = deadline.saturating_duration_since(Instant::now());
+    if e.lb < e.ub && !interruption::expired(cutoff) {
+        let rest = cutoff.saturating_duration_since(Instant::now());
         let cutoff = if c.settings.no_ladder {
-            deadline
+            cutoff
         } else {
-            (Instant::now() + rest * 4 / 5).min(deadline)
+            (Instant::now() + rest * 4 / 5).min(cutoff)
         };
         if verbose {
             println!(
@@ -1284,7 +1308,8 @@ pub fn solve(
             );
         }
         let t = attempt(
-            &c, &prefs, depth0, subsets, &residual, &mut spaces, e.ub, e.ub, e.lb, cutoff, verbose,
+            &c, &prefs, depth0, subsets, &residual, &mut spaces, e.ub, e.ub, e.lb, cutoff,
+            !c.settings.no_ladder, verbose,
         );
         e.nodes += t.nodes;
         if let Some((cost, ms)) = t.found {
@@ -1303,7 +1328,19 @@ pub fn solve(
 
     if e.lb < e.ub && !c.settings.no_ladder {
         ladder(
-            &c, &prefs, depth0, subsets, &residual, &mut spaces, &mut e, hi, deadline, verbose,
+            &c, &prefs, depth0, subsets, &residual, &mut spaces, &mut e, hi, cutoff, verbose,
+        );
+    }
+
+    if e.lb < e.ub {
+        e.lb = e.lb.max(between(e.lb)).min(e.ub);
+    }
+
+    // A cut attempt proves nothing about its target, so a ladder that closed
+    // its bracket early has not shown that the bound stops there.
+    if e.lb < e.ub && !c.settings.no_ladder {
+        climb(
+            &c, &prefs, depth0, subsets, &residual, &mut spaces, &mut e, deadline, verbose,
         );
     }
 
@@ -1353,7 +1390,7 @@ fn ladder(
             println!("  target {target} (bounds [{}, {}])", e.lb, e.ub);
         }
         let t = attempt(
-            c, prefs, depth0, subsets, residual, spaces, target, e.ub, e.lb, cutoff, verbose,
+            c, prefs, depth0, subsets, residual, spaces, target, e.ub, e.lb, cutoff, true, verbose,
         );
         e.nodes += t.nodes;
         if let Some((cost, ms)) = t.found {
@@ -1370,6 +1407,47 @@ fn ladder(
             hi = target.saturating_sub(1);
         }
         hi = hi.min(e.ub);
+    }
+}
+
+/// Targets above `lb`, the nearest first, each with all the time left and no
+/// watcher: nothing else is waiting for the time. The step doubles after
+/// each target reached.
+#[allow(clippy::too_many_arguments)]
+fn climb(
+    c: &Ctx,
+    prefs: &[Prefix],
+    depth0: usize,
+    subsets: usize,
+    residual: &[u64],
+    spaces: &mut [Space],
+    e: &mut Bracket,
+    deadline: Instant,
+    verbose: bool,
+) {
+    let mut step = 1u64;
+    while e.lb < e.ub && !interruption::expired(deadline) {
+        let target = e.lb.saturating_add(step).min(e.ub);
+        if verbose {
+            println!("  climb: target {target} (bounds [{}, {}])", e.lb, e.ub);
+        }
+        let t = attempt(
+            c, prefs, depth0, subsets, residual, spaces, target, e.ub, e.lb, deadline, false,
+            verbose,
+        );
+        e.nodes += t.nodes;
+        if let Some((cost, ms)) = t.found {
+            if cost < e.ub {
+                e.ub = cost;
+                e.patterns = ms;
+            }
+        }
+        e.lb = e.lb.max(t.lb.min(e.ub));
+        if !t.complete {
+            break;
+        }
+        e.lb = e.lb.max(target.min(e.ub));
+        step = step.saturating_mul(2);
     }
 }
 
@@ -1474,6 +1552,7 @@ fn attempt(
     true_ub: u64,
     floor: u64,
     deadline: Instant,
+    watched: bool,
     verbose: bool,
 ) -> Attempt {
     // Prefix bounds do not depend on the threshold; only progress is reset.
@@ -1501,7 +1580,8 @@ fn attempt(
         }
         {
             let (part, prefs) = (&part, &prefs);
-            scope.spawn(move || watch(part, prefs, start, deadline, c.settings.margin, verbose));
+            let margin = if watched { c.settings.margin } else { 0 };
+            scope.spawn(move || watch(part, prefs, start, deadline, margin, verbose));
         }
         for space in spaces.iter_mut() {
             let (c, part, prefs, residual) = (&c, &part, &prefs, &residual);

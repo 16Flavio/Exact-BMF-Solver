@@ -102,6 +102,8 @@ print(f"# OR-Tools {ortools.__version__}", flush=True)
 sol = cp_model.CpSolver()
 sol.parameters.max_time_in_seconds = limit
 sol.parameters.num_workers = workers
+if os.environ.get('CPSAT_LOG'):                # search log, for the bounds over time
+    sol.parameters.log_search_progress = True
 t0 = time.time()
 st = sol.Solve(mod)
 name = os.path.basename(path).replace('.txt', '')
